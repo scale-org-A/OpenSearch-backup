@@ -1,0 +1,255 @@
+import org.opensearch.gradle.Architecture
+import org.opensearch.gradle.DockerBase
+import org.opensearch.gradle.LoggedExec
+import org.opensearch.gradle.VersionProperties
+import org.opensearch.gradle.docker.DockerBuildTask
+import org.opensearch.gradle.info.BuildParams
+import org.opensearch.gradle.testfixtures.TestFixturesPlugin
+apply plugin: 'opensearch.standalone-rest-test'
+apply plugin: 'opensearch.test.fixtures'
+apply plugin: 'opensearch.internal-distribution-download'
+apply plugin: 'opensearch.rest-resources'
+
+testFixtures.useFixture()
+
+configurations {
+  aarch64OssDockerSource
+  ossDockerSource
+}
+
+dependencies {
+  aarch64OssDockerSource project(path: ":distribution:archives:oss-linux-aarch64-tar", configuration:"default")
+  ossDockerSource project(path: ":distribution:archives:oss-linux-tar", configuration:"default")
+}
+
+ext.expansions = { Architecture architecture, DockerBase base, boolean local ->
+  String classifier
+  if (local) {
+    if (architecture == Architecture.AARCH64) {
+      classifier = "linux-aarch64"
+    } else if (architecture == Architecture.X64) {
+      classifier = "linux-x86_64"
+    } else {
+      throw new IllegalArgumentException("Unsupported architecture [" + architecture + "]")
+    }
+  } else {
+    /* When sourcing the OpenSearch build remotely, the same Dockerfile needs
+     * to be able to fetch the artifact for any supported platform. We can't make
+     * the decision here. Bash will interpolate the `arch` command for us. */
+    classifier = "linux-\$(arch)"
+  }
+
+  final String opensearch = "opensearch-oss-${VersionProperties.getOpenSearch()}-${classifier}.tar.gz"
+
+  /* Both the following Dockerfile commands put the resulting artifact at
+   * the same location, regardless of classifier, so that the commands that
+   * follow in the Dockerfile don't have to know about the runtime
+   * architecture. */
+  String sourceOpenSearch
+  if (local) {
+    sourceOpenSearch = "COPY $opensearch /opt/opensearch.tar.gz"
+  } else {
+    //TODO - replace the URL for OpenSearch when available
+    sourceOpenSearch = """
+RUN curl --retry 8 -S -L \\
+      --output /opt/opensearch.tar.gz \\
+      <artifacts_link_placeholder>
+"""
+  }
+
+  return [
+    'base_image'          : base.getImage(),
+    'build_date'          : BuildParams.buildDate,
+    'git_revision'        : BuildParams.gitRevision,
+    'license'             : 'Apache-2.0',
+    'package_manager'     : 'yum',
+    'source_opensearch'   : sourceOpenSearch,
+    'docker_base'         : base.name().toLowerCase(),
+    'version'             : VersionProperties.getOpenSearch()
+  ]
+}
+
+private static String buildPath(Architecture architecture, DockerBase base) {
+  return 'build/' +
+    (architecture == Architecture.AARCH64 ? 'aarch64-' : '') +
+    'oss-' +
+    'docker'
+}
+
+private static String taskName(String prefix, Architecture architecture, DockerBase base, String suffix) {
+  return prefix +
+    (architecture == Architecture.AARCH64 ? 'Aarch64' : '') +
+    'Oss' +
+    suffix
+}
+
+project.ext {
+  dockerBuildContext = { Architecture architecture, DockerBase base, boolean local ->
+    copySpec {
+      into('bin') {
+        from project.projectDir.toPath().resolve("src/docker/bin")
+      }
+
+      into('config') {
+        from project.projectDir.toPath().resolve("src/docker/config")
+      }
+
+      from(project.projectDir.toPath().resolve("src/docker/Dockerfile")) {
+        expand(expansions(architecture, base, local))
+      }
+    }
+  }
+}
+
+void addCopyDockerContextTask(Architecture architecture, DockerBase base) {
+  if (base != DockerBase.CENTOS) {
+    throw new GradleException("The only allowed docker base image for OSS builds is CENTOS")
+  }
+
+  tasks.register(taskName("copy", architecture, base, "DockerContext"), Sync) {
+    expansions(architecture, base, true).findAll { it.key != 'build_date' }.each { k, v ->
+      inputs.property(k, { v.toString() })
+    }
+    into buildPath(architecture, base)
+
+    with dockerBuildContext(architecture, base, true)
+
+    if (architecture == Architecture.AARCH64) {
+      from configurations.aarch64OssDockerSource
+    } else {
+      from configurations.ossDockerSource
+    }
+  }
+}
+
+def createAndSetWritable(Object... locations) {
+  locations.each { location ->
+    File file = file(location)
+    file.mkdirs()
+    file.setWritable(true, false)
+  }
+}
+
+
+opensearch_distributions {
+  Architecture.values().each { eachArchitecture ->
+    "docker${ eachArchitecture == Architecture.AARCH64 ? '_aarch64' : '' }" {
+      architecture = eachArchitecture
+      type = 'docker'
+      version = VersionProperties.getOpenSearch()
+      failIfUnavailable = false // This ensures we don't attempt to build images if docker is unavailable
+    }
+  }
+}
+
+tasks.named("preProcessFixture").configure {
+  dependsOn opensearch_distributions.docker
+  doLast {
+    // tests expect to have an empty repo
+    project.delete(
+      "${buildDir}/oss-repo"
+    )
+    createAndSetWritable(
+      "${buildDir}/oss-repo",
+      "${buildDir}/logs/oss-1",
+      "${buildDir}/logs/oss-2"
+    )
+  }
+}
+
+tasks.register("integTest", Test) {
+  outputs.doNotCacheIf('Build cache is disabled for Docker tests') { true }
+  maxParallelForks = '1'
+  include '**/*IT.class'
+}
+
+tasks.named("check").configure {
+  dependsOn "integTest"
+}
+
+void addBuildDockerImage(Architecture architecture, DockerBase base) {
+  if (base != DockerBase.CENTOS) {
+    throw new GradleException("The only allowed docker base image for OSS builds is CENTOS")
+  }
+
+  final TaskProvider<DockerBuildTask> buildDockerImageTask =
+          tasks.register(taskName("build", architecture, base, "DockerImage"), DockerBuildTask) {
+    onlyIf { Architecture.current() == architecture }
+    TaskProvider<Sync> copyContextTask = tasks.named(taskName("copy", architecture, base, "DockerContext"))
+    dependsOn(copyContextTask)
+    dockerContext.fileProvider(copyContextTask.map { it.destinationDir })
+    baseImages = [ base.getImage() ]
+
+    String version = VersionProperties.getOpenSearch()
+      tags = [
+        //TODO remove the tag and replace with OpenSearch docker tag
+        "docker.elastic.co/elasticsearch/elasticsearch-oss:${version}",
+        "opensearch-oss:test"
+      ]
+  }
+  tasks.named("assemble").configure {
+    dependsOn(buildDockerImageTask)
+  }
+}
+
+for (final Architecture architecture : Architecture.values()) {
+  // We only create Docker images for the OSS distribution on CentOS.
+  for (final DockerBase base : DockerBase.values()) {
+    if (base == DockerBase.CENTOS) {
+      addCopyDockerContextTask(architecture, base)
+      addBuildDockerImage(architecture, base)
+    }
+  }
+}
+
+// We build the images used in compose locally, but the pull command insists on using a repository
+// thus we must disable it to prevent it from doing so.
+// Everything will still be pulled since we will build the local images on a pull
+if (tasks.findByName("composePull")) {
+  tasks.composePull.enabled = false
+}
+
+/*
+ * The export subprojects write out the generated Docker images to disk, so
+ * that they can be easily reloaded, for example into a VM for distribution testing
+ */
+subprojects { Project subProject ->
+  if (subProject.name.endsWith('-export')) {
+    apply plugin: 'distribution'
+
+    final Architecture architecture = subProject.name.contains('aarch64-') ? Architecture.AARCH64 : Architecture.X64
+    final DockerBase base = DockerBase.CENTOS
+
+    final String arch = architecture == Architecture.AARCH64 ? '-aarch64' : ''
+    final String suffix = '-oss'
+    final String extension = 'docker.tar'
+    final String artifactName = "opensearch${arch}${suffix}_test"
+
+    final String exportTaskName = taskName("export", architecture, base, "DockerImage")
+    final String buildTaskName = taskName("build", architecture, base, "DockerImage")
+    final String tarFile = "${parent.projectDir}/build/${artifactName}_${VersionProperties.getOpenSearch()}.${extension}"
+
+    tasks.register(exportTaskName, LoggedExec) {
+      inputs.file("${parent.projectDir}/build/markers/${buildTaskName}.marker")
+      executable 'docker'
+      outputs.file(tarFile)
+      args "save",
+        "-o",
+        tarFile,
+        "opensearch${suffix}:test"
+
+      dependsOn(parent.path + ":" + buildTaskName)
+      onlyIf { Architecture.current() == architecture }
+    }
+
+    artifacts.add('default', file(tarFile)) {
+      type 'tar'
+      name artifactName
+      builtBy exportTaskName
+    }
+
+    tasks.named("assemble").configure {
+      dependsOn(exportTaskName)
+    }
+  }
+}
